@@ -1,0 +1,1 @@
+This is the Ansible role used in the INFO department at IMT Atlantique to manage its LINSTOR HA cluster. It is provided here as a reference for people interested in deploying LINSTOR in an HA fashion. No contribution is accepted on this repository.

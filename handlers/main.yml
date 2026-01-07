@@ -1,0 +1,3 @@
+- name: "Reboot the machine (DKMS)"
+  reboot:
+    msg: "Rebooting to enroll DKMS key"

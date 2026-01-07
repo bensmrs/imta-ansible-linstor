@@ -1,0 +1,4 @@
+[[promoter]]
+[promoter.resources.linstor-db]
+start = ["var-lib-linstor.mount", "linstor-controller.service"]
+stop-services-on-exit = true

@@ -1,0 +1,6 @@
+[Unit]
+Description=LINSTOR controller FS mount
+
+[Mount]
+What=/dev/drbd/by-res/linstor-db/0
+Where=/var/lib/linstor

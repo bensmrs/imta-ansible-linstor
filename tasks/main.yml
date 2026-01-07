@@ -1,0 +1,276 @@
+- name: "Add LINBIT repository key"
+  copy:
+    src: 'linbit.asc'
+    dest: '/etc/apt/keyrings/linbit.asc'
+    owner: 'root'
+    group: 'root'
+    mode: '0644'
+
+- name: "Add LINBIT package sources"
+  copy:
+    src: 'linbit.sources'
+    dest: '/etc/apt/sources.list.d/linbit.sources'
+    owner: 'root'
+    group: 'root'
+    mode: '0644'
+
+- name: "Install DRBD DKMS"
+  package:
+    name:
+      - 'drbd-dkms'
+      - 'linux-headers-amd64'
+    state: latest
+    update_cache: true
+
+- name: "Enroll DKMS key to shim"
+  shell: "yes dkms | head -n 2 | mokutil --import /var/lib/dkms/mok.pub"
+  register: mok_import
+  changed_when: "'SKIP:' not in mok_import.stdout"
+  notify: "Reboot the machine (DKMS)"
+
+- name: "Notify system reboot if necessary"
+  meta: flush_handlers
+
+- name: "Install LINSTOR"
+  package:
+    name:
+      - 'drbd-reactor'
+      - 'linstor-client'
+      - 'linstor-controller'
+      - 'linstor-gui'
+      - 'linstor-satellite'
+    state: latest
+  throttle: 1
+
+- name: "Disable linstor-controller"
+  service:
+    name: 'linstor-controller.service'
+    enabled: false
+
+- name: "Find LINSTOR leader"
+  command: "linstor --machine-readable --controllers {{ inventory_hostname }}-sto node list"
+  register: get_nodes
+  changed_when: false
+  failed_when: false
+
+- name: "Collect the results"
+  include_tasks: 'register_linstor.yml'
+  when: "get_nodes.rc == 0 and get_nodes.stdout | from_json != [[]]"
+
+- name: "Bootstrap LINSTOR cluster"
+  block:
+    - name: "Start linstor-controller"
+      service:
+        name: 'linstor-controller.service'
+        state: started
+    - name: "Bootstrap the cluster on {{ inventory_hostname }}"
+      command: "linstor --controllers {{ inventory_hostname }}-sto node create --node-type combined {{ inventory_hostname }}-sto 192.168.10.{{ inventory_hostname[-1] }}"
+    - name: "Register the first node"
+      set_fact:
+        linstor_leader: "{{ inventory_hostname }}"
+  when: "linstor_leader is undefined"
+  run_once: true
+
+- name: "Configure LINSTOR cluster leader"
+  block:
+    - name: "Check LINSTOR storage pools"
+      command: "linstor --machine-readable --controllers {{ inventory_hostname }}-sto storage-pool list"
+      register: storage_pools
+      changed_when: false
+    - name: "Create LINSTOR storage pool"
+      command: "linstor --controllers {{ inventory_hostname }}-sto physical-storage create-device-pool --storage-pool incus --pool-name linstor-incus zfsthin {{ inventory_hostname }}-sto {{ linstor_disks | join(' ') }}"
+      when: "'incus' not in storage_pools.stdout | from_json | json_query('[0][].storage_pool_name')"
+    - name: "Check LINSTOR resource groups"
+      command: "linstor --machine-readable --controllers {{ inventory_hostname }}-sto resource-group list"
+      register: resource_groups
+      changed_when: false
+    - name: "Prepare LINSTOR database resource group"
+      command: "linstor --controllers {{ inventory_hostname }}-sto resource-group create --storage-pool incus --place-count 1 --diskless-on-remaining true linstor-db"
+      when: "'linstor-db' not in resource_groups.stdout | from_json | json_query('[0][].name')"
+    - name: "Check LINSTOR database resource group tuning"
+      command: "linstor --machine-readable --controllers {{ inventory_hostname }}-sto resource-group list --resource-groups linstor-db"
+      register: tuning
+      changed_when: false
+    - name: "Parse tuning data"
+      set_fact:
+        tuning_json: "{{ tuning.stdout | from_json | json_query('[0][0].props') }}"
+    - name: "Tune LINSTOR database resource group"
+      command: "linstor --controllers {{ inventory_hostname }}-sto resource-group drbd-options --auto-promote=no --quorum=majority --on-suspended-primary-outdated=force-secondary --on-no-quorum=io-error --on-no-data-accessible=io-error linstor-db"
+      when: "[('DrbdOptions/Resource/auto-promote', 'no'), ('DrbdOptions/Resource/on-no-data-accessible', 'io-error'), ('DrbdOptions/Resource/on-no-quorum', 'io-error'), ('DrbdOptions/Resource/on-suspended-primary-outdated', 'force-secondary'), ('DrbdOptions/Resource/quorum', 'majority')] is not subset (tuning_json.items())"
+    - name: "Check LINSTOR database volume groups"
+      command: "linstor --machine-readable --controllers {{ inventory_hostname }}-sto volume-group list linstor-db"
+      register: volume_groups
+      changed_when: false
+    - name: "Create LINSTOR database volume group"
+      command: "linstor volume-group create linstor-db"
+      when: "volume_groups.stdout | from_json == [[]]"
+    - name: "Check LINSTOR database volumes"
+      command: "linstor --machine-readable --controllers {{ inventory_hostname }}-sto volume list --resources linstor-db"
+      register: volumes
+      changed_when: false
+    - name: "Spawn a volume for LINSTOR database"
+      command: "linstor resource-group spawn-resources linstor-db linstor-db 200M"
+      when: "volumes.stdout | from_json == [[]]"
+    - name: "Create LINSTOR satellite service override directory"
+      file:
+        path: '/etc/systemd/system/linstor-satellite.service.d'
+        state: directory
+        owner: 'root'
+        group: 'root'
+        mode: '0755'
+    - name: "Create LINSTOR database mount service"
+      copy:
+        src: 'var-lib-linstor.mount'
+        dest: '/etc/systemd/system/var-lib-linstor.mount'
+        owner: 'root'
+        group: 'root'
+        mode: '0644'
+    - name: "Override LINSTOR satellite service"
+      copy:
+        src: 'linstor-satellite-override.conf'
+        dest: '/etc/systemd/system/linstor-satellite.service.d/override.conf'
+        mode: '0644'
+    - name: "Check drbd-reactor configuration"
+      stat:
+        path: '/etc/drbd-reactor.d/linstor-db.toml'
+      register: drbd_reactor_conf
+    - name: "Make LINSTOR database replicated"
+      block:
+        - name: "Move LINSTOR database files"
+          command: "mv /var/lib/linstor /var/lib/linstor.orig"
+        - name: "Create LINSTOR database mount point"
+          file:
+            path: '/var/lib/linstor'
+            state: directory
+            owner: 'root'
+            group: 'root'
+            mode: '0750'
+            attributes: '+i'
+        - name: "Make LINSTOR database primary"
+          command: "drbdadm primary linstor-db"
+        - name: "Format LINSTOR database drive"
+          filesystem:
+            fstype: ext4
+            dev: '/dev/drbd/by-res/linstor-db/0'
+        - name: "Mount LINSTOR database drive"
+          service:
+            name: 'var-lib-linstor.mount'
+            state: started
+            daemon-reload: true
+        - name: "Restart linstor-satellite"
+          service:
+            name: 'linstor-satellite.service'
+            state: restarted
+        - name: "Move back LINSTOR database"
+          shell: "mv /var/lib/linstor.orig/* /var/lib/linstor"
+        - name: "Delete LINSTOR database backup directory"
+          file:
+            path: '/var/lib/linstor.orig'
+            state: absent
+        - name: "Restart drbd-reactor"
+          service:
+            name: 'drbd-reactor.service'
+            state: restarted
+      when: "not drbd_reactor_conf.stat.exists"
+  when: "inventory_hostname == linstor_leader"
+
+- name: "Stop non-leader controllers"
+  service:
+    name: 'linstor-controller.service'
+    state: stopped
+  when: "inventory_hostname != linstor_leader"
+
+- name: "Bootstrap other LINSTOR nodes"
+  command: "linstor --controllers {{ linstor_leader }}-sto node create --node-type combined {{ inventory_hostname }}-sto 192.168.10.{{ inventory_hostname[-1] }}"
+  delegate_to: "{{ linstor_leader }}"
+  when: "inventory_hostname + '-sto' not in linstor_nodes and inventory_hostname != linstor_leader"
+
+- name: "Configure other LINSTOR nodes"
+  block:
+    - name: "Check LINSTOR storage pools"
+      command: "linstor --machine-readable --controllers {{ linstor_leader }}-sto storage-pool list --nodes {{ inventory_hostname }}-sto"
+      register: storage_pools
+      changed_when: false
+    - name: "Create LINSTOR storage pool"
+      command: "linstor --controllers {{ linstor_leader }}-sto physical-storage create-device-pool --storage-pool incus --pool-name linstor-incus zfsthin {{ inventory_hostname }}-sto {{ linstor_disks | join(' ') }}"
+      delegate_to: "{{ linstor_leader }}"
+      when: "'incus' not in storage_pools.stdout | from_json | json_query('[0][].storage_pool_name')"
+    - name: "Create LINSTOR satellite service override directory"
+      file:
+        path: '/etc/systemd/system/linstor-satellite.service.d'
+        state: directory
+        owner: 'root'
+        group: 'root'
+        mode: '0755'
+    - name: "Create LINSTOR database mount service"
+      copy:
+        src: 'var-lib-linstor.mount'
+        dest: '/etc/systemd/system/var-lib-linstor.mount'
+        owner: 'root'
+        group: 'root'
+        mode: '0644'
+    - name: "Override LINSTOR satellite service"
+      copy:
+        src: 'linstor-satellite-override.conf'
+        dest: '/etc/systemd/system/linstor-satellite.service.d/override.conf'
+        owner: 'root'
+        group: 'root'
+        mode: '0644'
+    - name: "Check drbd-reactor configuration"
+      stat:
+        path: '/etc/drbd-reactor.d/linstor-db.toml'
+      register: drbd_reactor_conf
+    - name: "Retrieve replicated LINSTOR database"
+      block:
+        - name: "Delete LINSTOR database"
+          file:
+            path: '/var/lib/linstor'
+            state: absent
+        - name: "Create LINSTOR database mount point"
+          file:
+            path: '/var/lib/linstor'
+            state: directory
+            owner: 'root'
+            group: 'root'
+            mode: '0750'
+            attributes: '+i'
+        - name: "Restart linstor-satellite"
+          service:
+            name: 'linstor-satellite.service'
+            state: restarted
+            daemon-reload: true
+        - name: "Setup drbd-reactor"
+          copy:
+            src: 'linstor-db.toml'
+            dest: '/etc/drbd-reactor.d/linstor-db.toml'
+            owner: 'root'
+            group: 'root'
+            mode: '0644'
+        - name: "Restart drbd-reactor"
+          service:
+            name: 'drbd-reactor.service'
+            state: restarted
+      when: "not drbd_reactor_conf.stat.exists"
+  when: "inventory_hostname + '-sto' not in linstor_nodes and inventory_hostname != linstor_leader"
+
+- name: "Sleep to resync"
+  pause:
+    seconds: 10
+
+- name: "Configure LINSTOR client"
+  template:
+    src: 'linstor-client.conf.j2'
+    dest: '/etc/linstor/linstor-client.conf'
+    owner: 'root'
+    group: 'root'
+    mode: '0644'
+
+- name: "Check Linstor database place count"
+  command: "linstor --machine-readable --controllers {{ linstor_leader }}-sto resource-group list --resource-groups linstor-db"
+  register: rg_data
+  changed_when: false
+  when: "inventory_hostname == linstor_leader"
+
+- name: "Adjust place count"
+  command: "linstor --controllers {{ linstor_leader }}-sto resource-group modify --place-count {{ groups.incus | length }} linstor-db"
+  when: "inventory_hostname == linstor_leader and rg_data.stdout | from_json | json_query('[0][0].select_filter.place_count') != groups.incus | length"
